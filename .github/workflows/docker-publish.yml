@@ -53,6 +53,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: VERSION=${{ github.ref_name }}
           # we do not use github hardware for multiarch builds
           # we use "make docker-multi" instead
           platforms: linux/amd64, linux/arm64
