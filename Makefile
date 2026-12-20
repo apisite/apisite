@@ -2,14 +2,14 @@
 
 GO                 ?= go
 DIST_DIRS          := find * -type d -exec
-VERSION            ?= $(shell git describe --tags)
+VERSION            ?= $(shell git describe --tags --always 2>/dev/null || echo 0.0-dev)
 # Last project tag (used in `make changelog`)
 RELEASE            ?= $(shell git describe --tags --abbrev=0 --always)
 SOURCES            ?= *.go */*.go
 
 # ------------------------------------------------------------------------------
 
-.PHONY: build install clean bootstrap-dist build-all dist
+.PHONY: test test-db build install clean bootstrap-dist build-all dist
 
 ##
 ## Available make targets
@@ -34,12 +34,21 @@ lint:
 	golint ./...
 	golangci-lint run ./...
 
+## Run tests without PostgreSQL
+test:
+	TEST_DATABASE= $(GO) test -race ./...
+
+## Run all tests with a PostgreSQL test database
+test-db:
+	@test -n "$$TEST_DATABASE" || { echo 'Set TEST_DATABASE to a PostgreSQL test DSN'; exit 1; }
+	$(GO) test -race -count=1 ./...
+
 ## Run tests and fill coverage.out
 cov: coverage.out
 
 # internal target
 coverage.out: $(SOURCES)
-	GIN_MODE=release $(GO) test -test.v -coverprofile=$@ -covermode=atomic -tags test ./...
+	$(GO) test -race -coverprofile=$@ -covermode=atomic ./...
 
 ## Open coverage report in browser
 cov-html: cov
@@ -59,9 +68,6 @@ install: build
 clean:
 	rm -f ./apisite
 	rm -rf ./dist
-
-#test:
-#	go test -c -coverpkg=. -tags test
 
 ## Changes from last tag
 changelog:

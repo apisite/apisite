@@ -1,50 +1,53 @@
-// Package tplfunc implements functions avalilable inside templates
+// Package tplfunc implements functions available inside templates
 package tplfunc
 
 import (
-	"github.com/gin-gonic/gin"
 	"html/template"
+	"net/http"
 
-	base "github.com/apisite/apitpl/ginapitpl/samplemeta"
+	"github.com/apisite/apitpl/httptpl"
 )
 
 // Meta holds template metadata
-// This func is not for use in templates
 type Meta struct {
-	base.Meta
+	httptpl.Meta
 	JS  []string
 	CSS []string
 }
 
 // NewMeta returns new initialised Meta struct
-// This func is not for use in templates
 func NewMeta(status int, ctype string) *Meta {
-	m := base.NewMeta(status, ctype)
-	return &Meta{Meta: *m}
+	return &Meta{Meta: *httptpl.NewMeta(status, ctype)}
 }
 
-// AddJS - add .js file to scripts list
-func (p *Meta) AddJS(file string) (string, error) {
+// AddJS appends a script path.
+func (p *Meta) AddJS(file string) string {
 	p.JS = append(p.JS, file)
-	return "", nil
+	return ""
 }
 
-// AddCSS - add .css file to styles list
-func (p *Meta) AddCSS(file string) (string, error) {
-	p.JS = append(p.CSS, file)
-	return "", nil
+// AddCSS appends a stylesheet path.
+func (p *Meta) AddCSS(file string) string {
+	p.CSS = append(p.CSS, file)
+	return ""
 }
 
-// SetProtoFuncs appends function templates and not related to request functions to funcs
-// This func is not for use in templates
+// SetProtoFuncs registers the application helpers and request prototype.
 func SetProtoFuncs(funcs template.FuncMap) {
-	funcs["request"] = func() interface{} { return nil }
-	funcs["param"] = func(key string) string { return "" }
+	funcs["request"] = func() *http.Request { return nil }
+	funcs["add"] = func(a, b int) int { return a + b }
+	funcs["atoi"] = atoi
+	funcs["pager"] = Pager
+	funcs["iterator"] = iterator
+	funcs["bool"] = func(a bool) string {
+		if a {
+			return "+"
+		}
+		return "-"
+	}
 }
 
-// SetRequestFuncs appends funcs which return real data inside request processing
-// This func is not for use in templates
-func SetRequestFuncs(funcs template.FuncMap, ctx *gin.Context) {
-	funcs["request"] = func() interface{} { return ctx.Request }
-	funcs["param"] = func(key string) string { return ctx.Param(key) }
+// SetRequestFuncs binds the request for one render.
+func SetRequestFuncs(funcs template.FuncMap, req *http.Request) {
+	funcs["request"] = func() *http.Request { return req }
 }

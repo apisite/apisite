@@ -1,116 +1,90 @@
 package tplfunc
 
 import (
-	//	"fmt"
-	"html/template"
+	"fmt"
+	"iter"
+	"maps"
 	"net/url"
 	"strconv"
-
-	"github.com/acoshift/paginate"
-	"github.com/spf13/cast"
 )
 
-// Page holds pagination functionality
+// Page represents a pagination link. ID zero marks a gap.
 type Page struct {
-	ID      int64 // Page number
-	IsPrev  bool  // Is it a 'prev' link
-	IsNext  bool  // Is it a 'last' link
-	Allowed bool
-	Href    string // Page href
-
-	//	IsCurrent   bool // Is this a current page
-	//	IsFirst     bool // Is it a first page
-	//	IsLast      bool // Is it a last page
+	ID             int64
+	IsPrev, IsNext bool
+	Allowed        bool
+	Href           string
 }
 
-func valWithDefaultInt64(args url.Values, key string, valDefault int64) int64 {
-	a, ok := args[key]
-	if !ok {
-		return valDefault
-	}
-	if len(a) == 0 {
-		return valDefault
-	}
-	return cast.ToInt64(a[0])
-}
-
-// Pager returns array with pagination links
-func Pager(args url.Values, count interface{}, argPrefix string, rowsMax, around, edge int64) *[]Page {
-	itemCount := cast.ToInt64(count)
-
-	rowLimit := valWithDefaultInt64(args, argPrefix+"lim", rowsMax)
-	rowOffset := valWithDefaultInt64(args, argPrefix+"off", 0)
-
-	pn := paginate.FromLimitOffset(rowLimit, rowOffset, itemCount)
-	pageCurrent := rowOffset/rowLimit + 1
-	p := []Page{}
-	p = append(p, Page{IsPrev: true, Allowed: pn.CanPrev(), ID: pn.Prev(), Href: ""})
-	for _, pi := range pn.Pages(around, edge) {
-		p = append(p, Page{Allowed: pi != pageCurrent, ID: pi, Href: ""})
-	}
-	p = append(p, Page{IsNext: true, Allowed: pn.CanNext(), ID: pn.Next(), Href: ""})
-
-	if rowLimit != rowsMax {
-		args.Set(argPrefix+"lim", cast.ToString(rowLimit))
+// Pager builds links without modifying the request query. PostgreSQL can
+// supply the count as an integer of different widths, text or a JSON number.
+func Pager(args url.Values, count any, prefix string, rowsMax, around, edge int64) []Page {
+	query := make(url.Values, len(args)+2)
+	maps.Copy(query, args)
+	lim, off := prefix+"lim", prefix+"off"
+	limit, err := strconv.ParseInt(args.Get(lim), 10, 64)
+	if err != nil || limit <= 0 || limit == rowsMax {
+		limit = max(rowsMax, 1)
+		query.Del(lim)
 	} else {
-		args.Del(argPrefix + "lim")
+		query.Set(lim, strconv.FormatInt(limit, 10))
 	}
-
-	for i := range p {
-		if p[i].ID > 1 {
-			args.Set(argPrefix+"off", cast.ToString(rowLimit*(p[i].ID-1)))
-		} else {
-			args.Del(argPrefix + "off")
-		}
-		p[i].Href = "?" + args.Encode()
-	}
-	return &p
-}
-
-func interator(min, max int) []int {
-	var ret []int
-	if max == 0 {
-		return ret
-	}
-	for i := min; i <= max; i++ {
-		ret = append(ret, i)
-	}
-	return ret
-}
-
-func add(a, b int) int {
-	return a + b
-}
-
-func atoi(a string, def int) int {
-	if a == "" {
-		return def
-	}
-	rv, err := strconv.Atoi(a)
+	offset, err := strconv.ParseInt(args.Get(off), 10, 64)
 	if err != nil {
-		return def
+		offset = 0
 	}
-	return rv
+	n, err := strconv.ParseInt(fmt.Sprint(count), 10, 64)
+	if err != nil {
+		n = 0
+	}
+	// Zero-based indices keep even the last page of a bigint count in range.
+	last := (max(n, 1) - 1) / limit
+	current := min(max(offset, 0)/limit, last)
+	link := func(i int64) Page {
+		if i == 0 {
+			query.Del(off)
+		} else {
+			query.Set(off, strconv.FormatInt(i*limit, 10))
+		}
+		return Page{ID: i + 1, Allowed: i != current, Href: "?" + query.Encode()}
+	}
 
+	prev, next := link(max(current-1, 0)), link(min(current+1, last))
+	prev.IsPrev, next.IsNext = true, true
+	pages := []Page{prev}
+	around, edge = max(around, 0), min(max(edge, 0), last+1)
+	// Merge the two edges and the current window, folding only gaps of
+	// two or more pages. Never iterate through a skipped range.
+	var cursor int64
+	addRange := func(start, end int64) {
+		if start-cursor > 1 {
+			pages = append(pages, Page{})
+			cursor = start
+		}
+		for ; cursor < end; cursor++ {
+			pages = append(pages, link(cursor))
+		}
+	}
+	addRange(0, edge)
+	addRange(current-min(around, current), current+1+min(around, last-current))
+	addRange(last+1-edge, last+1)
+	return append(pages, next)
 }
 
-// SetSimpleFuncs registers all prevoious funcs in given FuncMap
-// This func is not for use in templates
-func SetSimpleFuncs(funcs template.FuncMap) {
-	funcs["add"] = add
-	funcs["atoi"] = atoi
-	funcs["pager"] = Pager
-	funcs["interator"] = interator
-	funcs["bool"] = func(a bool) string {
-		if a {
-			return "+"
+func iterator(first, last int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for i := first; i <= last; i++ {
+			if !yield(i) || i == last {
+				return
+			}
 		}
-		return "-"
 	}
-	funcs["HTML"] = func(s string) template.HTML {
-		return template.HTML(s) //nolint:gosec // G203: This string created in our template.
+}
+
+func atoi(s string, fallback int) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return fallback
 	}
-	funcs["ref"] = func(a *interface{}) interface{} {
-		return *a
-	}
+	return n
 }

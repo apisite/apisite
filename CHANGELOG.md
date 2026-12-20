@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+* Use Go 1.26, net/http, slog, pgx/v5, apitpl v0.4.0 and procapi v0.4.0.
+* Build Docker images and run CI from the apisite checkout alone.
+* HTTP options use the `--http.*` namespace. The default listener is now
+  `:8080` on all interfaces. Use `--http.listen=localhost:8080` for local access.
+* The RPC prefix defaults to `/rpc`. The default POST limit is 1 MiB.
+* Layouts use `{{content}}`. Migrate template helpers as described in
+  [README.md](README.md#running-apisite).
+
+### Fixed
+
+* Isolate template data across requests and enforce read-only GET, HEAD and
+  template calls. Roll back writes when encoding an RPC result fails.
+* Preserve the caller's default logger and withhold connection strings on
+  PostgreSQL configuration errors.
+* Reject invalid pool settings before starting background workers. Prevent
+  encoded dot segments from exposing static files under reserved RPC paths.
+
 ## [0.6.12] - 2023-12-20
 
 ### Update deps

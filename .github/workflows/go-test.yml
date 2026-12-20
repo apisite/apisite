@@ -5,30 +5,36 @@ permissions:
 on:
   push:
     branches: [ master ]
+  pull_request:
+    branches: [ master ]
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: apisite_test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v3
-      - name: Set up Go
-        uses: actions/setup-go@v3
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
-          go-version: 1.24
-      - name: Run Gosec Security Scanner
-        uses: securego/gosec@master
+          go-version-file: go.mod
+      - run: go vet ./...
+      - name: Test with PostgreSQL
+        env:
+          TEST_DATABASE: postgres://postgres:apisite_test@127.0.0.1:5432/test?sslmode=disable
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+      - uses: actions/upload-artifact@v7
         with:
-          # we let the report trigger content trigger a failure using the GitHub Security features.
-          args: '-no-fail -fmt sarif -out results.sarif ./...'
-      - name: Test
-        run: go test -v -tags test ./...
-      - name: Update coverage report
-        uses: ncruces/go-coverage-report@v0
-        with:
-          report: 'true'
-          chart: 'true'
-          amend: 'false'
-        if: |
-          github.event_name == 'push'
-        continue-on-error: true
-
+          name: coverage
+          path: coverage.out
+      - name: Run Gosec
+        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 ./...

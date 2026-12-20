@@ -1,25 +1,19 @@
-#FROM golang:1.15.5-alpine3.12
-FROM ghcr.io/dopos/golang-alpine:1.16.10-alpine3.14 as builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go ./
+COPY app ./app
+COPY tplfunc ./tplfunc
+ARG VERSION=0.0-dev
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags "-X main.version=${VERSION}" -o /out/apisite .
 
+FROM alpine:3.23
+LABEL org.opencontainers.image.authors="Aleksei Kovrizhkin <lekovr+apisite@gmail.com>"
+# poma dependencies
+RUN apk add --no-cache curl make coreutils diffutils gawk git openssl postgresql-client bash
 WORKDIR /opt/apisite
-RUN apk --update add curl git
-ADD . .
-RUN go build -o apisite -ldflags "-X main.version=`git describe --tags --always`" *.go
-
-#FROM alpine:3.12
-FROM ghcr.io/dopos/docker-alpine:v3.14
-
-MAINTAINER Aleksei Kovrizhkin <lekovr+apisite@gmail.com>
-ENV DOCKERFILE_VERSION  210122
-
-# poma deps
-RUN apk --update add curl make coreutils diffutils gawk git openssl postgresql-client bash
-
-WORKDIR /opt/apisite
-
-COPY --from=0 /opt/apisite/apisite /usr/bin/apisite
-
-# apisite default port
+COPY --from=builder /out/apisite /usr/bin/apisite
 EXPOSE 8080
-
 CMD ["/usr/bin/apisite"]

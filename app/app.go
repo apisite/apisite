@@ -1,202 +1,202 @@
-// Package app implements apisite command functions
+// Package app assembles the apisite server.
 package app
 
 import (
 	"context"
-	"github.com/pkg/errors"
+	"errors"
+	"fmt"
 	"html/template"
-	"log"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"time"
+	"path"
+	"strings"
+	"unicode"
 
-	mapper "github.com/birkirb/loggers-mapper-logrus"
-	//	"github.com/onrik/logrus/filename"
-	"github.com/sirupsen/logrus"
-	"gopkg.in/birkirb/loggers.v1"
-
-	"github.com/jessevdk/go-flags"
-
-	"github.com/gin-contrib/static"
-	"github.com/gin-gonic/gin"
-
-	"github.com/apisite/procapi"
-	"github.com/apisite/procapi/ginproc"
+	"github.com/LeKovr/go-kit/config"
+	"github.com/LeKovr/go-kit/server"
+	httpserver "github.com/LeKovr/go-kit/server/http"
+	"github.com/LeKovr/go-kit/slogger"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/apisite/apisite/tplfunc"
 	"github.com/apisite/apitpl"
-	"github.com/apisite/apitpl/ginapitpl"
+	"github.com/apisite/apitpl/httptpl"
 	"github.com/apisite/apitpl/lookupfs"
+	"github.com/apisite/procapi"
+	"github.com/apisite/procapi/httpproc"
 )
 
-// Config holds all config vars
+// Config holds command line and environment settings.
 type Config struct {
-	Addr           string        `long:"http_addr" default:"localhost:8080"  description:"Http listen address"`
-	ContentType    string        `long:"content_type" default:"text/html; charset=utf-8" description:"Default content type"`
-	Error404       string        `long:"error_404" default:".404" description:"Template called when page is not found"`
-	BufferSize     int           `long:"buffer_size" default:"64" description:"Template buffer size"`
-	MaxHeaderBytes int           `long:"maxheader" description:"MaxHeaderBytes"`
-	ReadTimeout    time.Duration `long:"rto" default:"10s" description:"HTTP read timeout"`
-	WriteTimeout   time.Duration `long:"wto" default:"60s" description:"HTTP write timeout"`
-
-	FS  lookupfs.Config `group:"Filesystem Options" namespace:"fs" env-namespace:"FS"`
-	API procapi.Config  `group:"API Options" namespace:"api" env-namespace:"API"`
+	config.EnableShowVersion
+	ContentType string            `long:"content_type" default:"text/html; charset=utf-8" description:"Default content type"`
+	Error404    string            `long:"error_404" default:".404" description:"Template for missing pages"`
+	Static      string            `long:"static" default:"static" description:"Static files directory"`
+	BufferSize  int               `long:"buffer_size" default:"64" description:"Number of reusable template buffers"`
+	ParseAlways bool              `long:"parse-always" description:"Reparse templates on every request"`
+	HTTP        httpserver.Config `group:"HTTP Options" namespace:"http" env-namespace:"HTTP"`
+	Server      server.Config     `group:"Server Options" namespace:"server" env-namespace:"SERVER"`
+	Log         slogger.Config    `group:"Logging Options" namespace:"log" env-namespace:"LOG"`
+	FS          lookupfs.Config   `group:"Filesystem Options" namespace:"fs" env-namespace:"FS"`
+	RPC         RPCConfig         `group:"RPC Options" namespace:"rpc" env-namespace:"RPC"`
+	API         procapi.Config    `group:"API Options" namespace:"api" env-namespace:"API"`
 }
 
-var (
-	// ErrGotHelp returned after showing requested help
-	ErrGotHelp = errors.New("help printed")
-	// ErrBadArgs returned after showing command args error message
-	ErrBadArgs = errors.New("option error printed")
-)
-
-// Version value will be set in main()
-var Version = "0.0-dev"
-
-// Run called by main() and prerforms all of app
-func Run(exitFunc func(code int)) {
-	var err error
-	var cfg *Config
-	defer func() { shutdown(exitFunc, err) }()
-	cfg, err = setupConfig()
-	if err != nil {
-		return
-	}
-	l := setupLog()
-	var r *gin.Engine
-	r, err = setupRouter(cfg, l)
-	if err != nil {
-		return
-	}
-	err = runServer(l, cfg, r)
+// RPCConfig controls the HTTP routes for RPC methods.
+type RPCConfig struct {
+	Prefix string `long:"prefix" env:"PREFIX" default:"/rpc" description:"URL path prefix for RPC methods"`
 }
 
-// exit after deferred cleanups have run
-func shutdown(exitFunc func(code int), e error) {
-	if e != nil {
-		var code int
-		switch e {
-		case ErrGotHelp:
-			code = 3
-		case ErrBadArgs:
-			code = 2
-		default:
-			code = 1
-			log.Printf("Run error: %s", e.Error())
-		}
-		exitFunc(code)
+func (rpc RPCConfig) validate() error {
+	p := rpc.Prefix
+	if !path.IsAbs(p) || p == "/" || path.Clean(p) != p || strings.ContainsAny(p, "{}%?#\\") ||
+		strings.ContainsFunc(p, unicode.IsSpace) || strings.ContainsFunc(p, unicode.IsControl) {
+		return fmt.Errorf("invalid rpc.prefix %q: expected a literal path like /api/v1 without a trailing slash", p)
 	}
-}
-
-func setupConfig() (*Config, error) {
-	cfg := &Config{}
-	p := flags.NewParser(cfg, flags.Default)
-	if _, err := p.Parse(); err != nil {
-		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			return nil, ErrGotHelp
-		}
-		return nil, ErrBadArgs
-	}
-	return cfg, nil
-}
-
-// setupLog creates logger
-func setupLog() loggers.Contextual {
-	l := logrus.New()
-	if gin.IsDebugging() {
-		l.SetLevel(logrus.DebugLevel)
-		l.SetReportCaller(true)
-	}
-	return &mapper.Logger{Logger: l} // Same as mapper.NewLogger(l) but without info log message
-}
-
-func setupRouter(cfg *Config, log loggers.Contextual) (*gin.Engine, error) {
-
-	// procapi
-
-	db := procapi.New(cfg.API, log, nil)
-	err := db.Open()
-	if err != nil {
-		return nil, err
-	}
-	err = db.LoadMethods()
-	if err != nil {
-		return nil, err
-	}
-	api := ginproc.NewServer(log, db)
-
-	// apitpl
-
-	allFuncs := template.FuncMap{
-		"version": func() string { return Version },
-	}
-	tplfunc.SetSimpleFuncs(allFuncs)
-	tplfunc.SetProtoFuncs(allFuncs)
-	api.SetProtoFuncs(allFuncs)
-
-	//	gin.SetMode(gin.ReleaseMode)
-
-	r := gin.Default()
-
-	fs := lookupfs.New(cfg.FS)
-	tfs, err := apitpl.New(cfg.BufferSize).Funcs(allFuncs).LookupFS(fs).Parse()
-	if err != nil {
-		return nil, err
-	}
-	tfs.ParseAlways(gin.IsDebugging())
-	gintpl := ginapitpl.New(log, tfs)
-	gintpl.RequestHandler = func(ctx *gin.Context, funcs template.FuncMap) ginapitpl.MetaData {
-		tplfunc.SetRequestFuncs(funcs, ctx)
-		api.SetRequestFuncs(funcs, ctx)
-		m := tplfunc.NewMeta(http.StatusOK, cfg.ContentType)
-		m.SetLayout(cfg.FS.DefLayout)
-		return m
-	}
-
-	gintpl.Route("", r)
-
-	r.Use(static.Serve("/", static.LocalFile("./static", false)))
-	r.NoRoute(func(c *gin.Context) {
-		gintpl.HTML(c, cfg.Error404)
-	})
-
-	if err = api.Route("/rpc", r); err != nil {
-		return nil, err
-	}
-
-	return r, nil
-}
-
-func runServer(log loggers.Contextual, cfg *Config, r *gin.Engine) error {
-
-	srv := &http.Server{
-		Addr:           cfg.Addr,
-		Handler:        r,
-		ReadTimeout:    cfg.ReadTimeout,
-		WriteTimeout:   cfg.WriteTimeout,
-		MaxHeaderBytes: cfg.MaxHeaderBytes,
-	}
-
-	go func() {
-		// service connections
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal(err)
-		}
-	}()
-
-	// Wait for interrupt signal to gracefully shutdown the server with
-	// a timeout of 5 seconds.
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt)
-	<-quit
-	log.Println("Shutdown Server ...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatal("Server Shutdown:", err)
-	}
-	log.Println("Server stopped")
 	return nil
+}
+
+func (rpc RPCConfig) reserved(p string) bool {
+	return p == rpc.Prefix || strings.HasPrefix(p, rpc.Prefix+"/")
+}
+
+func initialConfig() Config {
+	return Config{HTTP: httpserver.Config{AccessLog: httpserver.AccessLogDisabled, MaxBodyBytes: 1 << 20}}
+}
+
+// Run reports application errors through its own logger and returns the exit status.
+func Run(ctx context.Context, version string, args []string) int {
+	cfg := initialConfig()
+	if err := config.Open(&cfg, args...); err != nil {
+		return config.ExitCode(err)
+	}
+	log, closeLog, err := slogger.New(cfg.Log, nil)
+	if err != nil {
+		slog.ErrorContext(ctx, "Configure logging", slogger.ErrAttr(err))
+		return config.ExitError
+	}
+	err = serve(ctx, cfg, version, log, httpserver.New(cfg.HTTP))
+	if err != nil {
+		log.ErrorContext(ctx, "Application error", slogger.ErrAttr(err))
+	}
+	if closeErr := closeLog(); closeErr != nil {
+		slog.ErrorContext(ctx, "Close log", slogger.ErrAttr(closeErr))
+		return config.ExitError
+	}
+	return config.ExitCode(err)
+}
+
+func serve(ctx context.Context, cfg Config, version string, log *slog.Logger, srv *httpserver.Service) error {
+	if cfg.BufferSize < 0 {
+		return errors.New("buffer_size cannot be negative")
+	}
+	poolConfig, err := pgxpool.ParseConfig(cfg.API.DSN)
+	if err != nil {
+		// A pgx parse error can include credentials from the connection URL.
+		return errors.New("invalid PostgreSQL connection settings (api.dsn)")
+	}
+	if poolConfig.HealthCheckPeriod <= 0 {
+		return errors.New("api.dsn: pool_health_check_period must be positive")
+	}
+	if min(poolConfig.MinConns, poolConfig.MinIdleConns) < 0 || max(poolConfig.MinConns, poolConfig.MinIdleConns) > poolConfig.MaxConns {
+		return errors.New("api.dsn: pool_min_conns and pool_min_idle_conns must be between zero and pool_max_conns")
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		return fmt.Errorf("PostgreSQL pool: %w", err)
+	}
+	defer pool.Close()
+	db, err := procapi.New(cfg.API, log, pool)
+	if err != nil {
+		return err
+	}
+	if err = setupRouter(srv.ServeMux(), cfg, log, version, db); err != nil {
+		return err
+	}
+	if err = db.LoadMethods(ctx); err != nil {
+		return fmt.Errorf("load RPC catalog: %w", err)
+	}
+	log.InfoContext(ctx, "Starting apisite", "version", version, "address", cfg.HTTP.Listen)
+	return server.New(cfg.Server).WithShutdown(srv.Shutdown).Run(ctx, srv.Run)
+}
+
+func setupRouter(mux *http.ServeMux, cfg Config, log *slog.Logger, version string, db httpproc.Caller) error {
+	if err := cfg.RPC.validate(); err != nil {
+		return err
+	}
+	api := httpproc.NewServer(log, db)
+	rpc := http.NewServeMux()
+	api.Route(cfg.RPC.Prefix, rpc)
+	funcs := template.FuncMap{"version": func() string { return version }}
+	tplfunc.SetProtoFuncs(funcs)
+	api.SetProtoFuncs(funcs)
+	files := lookupfs.New(cfg.FS)
+	pages, err := apitpl.New(cfg.BufferSize).Funcs(funcs).LookupFS(files).ParseAlways(cfg.ParseAlways).Parse()
+	if err != nil {
+		return fmt.Errorf("load templates: %w", err)
+	}
+	view := httptpl.New(log, pages)
+	view.RequestHandler = func(r *http.Request, funcs template.FuncMap) httptpl.MetaData {
+		tplfunc.SetRequestFuncs(funcs, r)
+		api.SetRequestFuncs(funcs, r)
+		meta := tplfunc.NewMeta(http.StatusOK, cfg.ContentType)
+		meta.SetLayout(cfg.FS.DefLayout)
+		return meta
+	}
+	view.ValidateRoute = func(name, route string) error {
+		if cfg.RPC.reserved(route) {
+			return fmt.Errorf("template %s conflicts with reserved path %s", files.Pages[name].Path, cfg.RPC.Prefix)
+		}
+		return nil
+	}
+	site := http.NewServeMux()
+	_, has404 := files.Pages[cfg.Error404]
+	site.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if serveStatic(w, r, cfg.Static) {
+			return
+		}
+		if !has404 {
+			http.NotFound(w, r)
+			return
+		}
+		view.HTML(w, r, cfg.Error404, http.StatusNotFound)
+	})
+	if err = view.Route("", site); err != nil {
+		return err
+	}
+	// Dispatch before page wildcards, static files or the custom 404 can match.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.RPC.reserved(r.URL.Path) {
+			rpc.ServeHTTP(w, r)
+			return
+		}
+		site.ServeHTTP(w, r)
+	})
+	return nil
+}
+
+// serveStatic serves regular files and index.html, never directory listings.
+func serveStatic(w http.ResponseWriter, r *http.Request, root string) bool {
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	if name == "" || strings.HasSuffix(name, "/") {
+		name += "index.html"
+	}
+	// ServeMux cleans the escaped path. A decoded dot segment could
+	// otherwise make a second path to a file under the RPC prefix.
+	if root == "" || !fs.ValidPath(name) || strings.Contains(name, `\`) {
+		return false
+	}
+	f, err := os.OpenInRoot(root, name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	http.ServeContent(w, r, path.Base(name), info.ModTime(), f)
+	return true
 }
