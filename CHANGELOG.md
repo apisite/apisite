@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.7.1] - 2026-12-20
+
+### Changed
+
+* Update `github.com/jackc/pgx/v5` from v5.9.2 to v5.13.0.
+
+### Fixed
+
+* Pass the release tag to the Docker build so `apisite --version` and
+  startup logs report the correct version in published images.
+
 ## [0.7.0] - 2026-12-20
 
 ### Changed
