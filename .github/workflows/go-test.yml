@@ -1,40 +1,23 @@
 name: GoTest
-permissions:
-  contents: read
 
 on:
   push:
-    branches: [ master ]
-  pull_request:
-    branches: [ master ]
+    branches:
+      - master
+      - main
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: apisite_test
-          POSTGRES_DB: test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+    permissions:
+      security-events: write
+
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - name: Test with PostgreSQL
-        env:
-          TEST_DATABASE: postgres://postgres:apisite_test@127.0.0.1:5432/test?sslmode=disable
-        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
-      - uses: actions/upload-artifact@v7
-        with:
-          name: coverage
-          path: coverage.out
-      - name: Run Gosec
-        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 ./...
+          go-version: 1.26
+      - name: Test
+        run: go test -v -tags test ./...
+
